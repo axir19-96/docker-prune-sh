@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# bin/docker-prune - remove dangling images and stopped containers.
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)
+
+# shellcheck source=../lib/confirm.sh
+. "${ROOT_DIR}/lib/confirm.sh"
+# shellcheck source=../lib/report.sh
+. "${ROOT_DIR}/lib/report.sh"
+
+usage() {
+  cat <<'USAGE'
+usage: bin/docker-prune [options]
+
+  -n, --dry-run      list candidates and exit without removing
+  -f, --force        skip the interactive confirmation prompt
+  -c, --config PATH  read settings from PATH
+  -h, --help         print this message
+
+exit codes:
+  0  cleanup finished, nothing to do, or dry run
+  1  cleanup aborted by the operator
+  2  bad command line
+  3  docker binary missing or config unreadable
+USAGE
+}
+
+DRY_RUN=0
+FORCE=0
+CONFIG="${ROOT_DIR}/config/prune.json"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run) DRY_RUN=1 ;;
+    -f|--force)   FORCE=1 ;;
+    -c|--config)
+      if [ "$#" -lt 2 ]; then
+        printf 'option %s needs a path\n' "$1" >&2
+        exit 2
+      fi
+      CONFIG=$2
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+if ! command -v docker >/dev/null 2>&1; then
+  printf 'docker binary not found on PATH\n' >&2
+  exit 3
+fi
+
+if [ ! -r "$CONFIG" ]; then
+  printf 'cannot read config: %s\n' "$CONFIG" >&2
+  exit 3
+fi
+
+INCLUDE_VOLUMES=$(json_bool "$CONFIG" include_volumes false)
+
+CONTAINERS=$(docker ps -aq --filter status=exited --filter status=created || true)
+IMAGES=$(docker images -qf dangling=true || true)
+
+CONTAINER_COUNT=$(count_lines "$CONTAINERS")
+IMAGE_COUNT=$(count_lines "$IMAGES")
+
+report_candidates "containers" "$CONTAINER_COUNT" "$CONTAINERS"
+report_candidates "images" "$IMAGE_COUNT" "$IMAGES"
+
+TOTAL=$((CONTAINER_COUNT + IMAGE_COUNT))
+
+if [ "$TOTAL" -eq 0 ]; then
+  printf 'nothing to prune\n'
+  exit 0
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  report_summary "$CONTAINER_COUNT" "$IMAGE_COUNT" "dry-run"
+  exit 0
+fi
+
+if [ "$FORCE" -eq 0 ]; then
+  if ! confirm "remove ${TOTAL} candidate(s)"; then
+    printf 'aborted\n'
+    exit 1
+  fi
+fi
+
+removed_containers=0
+if [ "$CONTAINER_COUNT" -gt 0 ]; then
+  # shellcheck disable=SC2086
+  docker rm $CONTAINERS >/dev/null
+  removed_containers=$CONTAINER_COUNT
+fi
+
+removed_images=0
+if [ "$IMAGE_COUNT" -gt 0 ]; then
+  # shellcheck disable=SC2086
+  docker rmi $IMAGES >/dev/null
+  removed_images=$IMAGE_COUNT
+fi
+
+if [ "$INCLUDE_VOLUMES" = "true" ]; then
+  docker volume prune -f >/dev/null
+fi
+
+report_summary "$removed_containers" "$removed_images" "applied"
