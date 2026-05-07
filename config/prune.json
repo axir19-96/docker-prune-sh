@@ -1,0 +1,4 @@
+{
+  "include_volumes": false,
+  "note": "Set include_volumes to true to prune unused volumes after the image pass."
+}
